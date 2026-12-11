@@ -1,96 +1,78 @@
 # pi-rem-context
 
-REM sleep for your Pi agent's context.
+[![Pi Version](https://img.shields.io/badge/Pi-1.4+-blue)](https://pi.dev)
+[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-Long sessions accumulate stale tool output, dead-end explorations, and
-superseded context — "context rot" that degrades reasoning long before you hit
-the hard token limit. Just as REM sleep consolidates memories so you wake up
-refreshed, `pi-rem-context` lets the agent proactively compact its context at
-natural milestone boundaries (after research, large exploratory reads, or a
-completed subtask) to keep working memory focused and lean.
+REM sleep for your [Pi](https://pi.dev) agent's context.
 
-It adds an opt-in, LLM-callable `compact_context` tool. Older history is
-distilled into a structured summary through Pi's default compaction mechanism,
-and the agent picks up the task refreshed automatically once the turn settles.
+Long sessions get cluttered with old tool output and dead ends. This context rot degrades reasoning long before you hit the token limit. `pi-rem-context` lets the agent proactively summarize the conversation at natural breaks to keep the context focused.
+
+The extension is lean and stays out of the way. It adds almost nothing to your context and is disabled by default.
+
+To enable it by default, add `+compact_context` to your `defaultTools` list in `settings.json`.
 
 ## Requirements
 
-- Pi (`@earendil-works/pi-coding-agent`) 1.4 or newer.
+- Pi 1.4 or newer.
 
 ## Installation
 
-From a local checkout:
+Install via git:
 
 ```bash
-pi install ./
+pi install git:github.com/sevangelatos/pi-rem-context
 ```
 
-Or try it for a single invocation without changing settings:
+Try it once:
 
 ```bash
-pi -e ./
+pi -e git:github.com/sevangelatos/pi-rem-context --rem-context
 ```
+
+Local dev: `pi install ./`
 
 ## Activation
 
-The tool is inactive by default. Three ways to activate it, in precedence
-order (branch state beats the CLI flag, which beats Pi's resolved defaults):
+**Inactive by default.** Precedence is top to bottom.
 
-1. **Interactive toggle** — `/rem-context [on|off|status]`. The toggle is
-   persisted as a branch state entry, so it follows the branch it was set on.
-   `status` reports the current state without changing anything.
-2. **CLI flag** — `--rem-context`. Process-scoped: it re-applies on `/new`
-   (a fresh session activates the tool again even if an earlier session ran
-   `/rem-context off`).
-3. **Persistent default** — Pi's `settings.json` via `defaultTools`:
-   `"+compact_context"` globally, or `"-compact_context"` per project. With no
-   branch entry and no flag, Pi's resolved default is preserved as-is.
+| Method | Command / Flag | Scope |
+|---|---|---|
+| **Interactive** | `/rem-context [on\|off\|status]` | Branch state |
+| **CLI Flag** | `--rem-context` | Process scoped |
+| **Persistent** | `+compact_context` in `settings.json` | Global or project default |
+
+## Usage
+
+1. **Activate**: Run `/rem-context on` or use the flag.
+2. **Work**: Do a large task. Prompt the agent to compact at milestones or add it to the plan.
+3. **Compact**: The agent calls `compact_context`.
+4. **Resume**: The agent continues the task automatically.
 
 ## The `compact_context` tool
 
 ```text
-customInstructions?: string        focus areas or details to highlight in the summary
-keepRecentTokens?: integer (>= 0)  approximate tokens of recent context to keep
+customInstructions?: string        what to highlight in the summary
+keepRecentTokens?: integer (>= 0)  approximate tokens to keep
 ```
 
-A call is accepted with a scheduling confirmation; the compaction itself runs
-when the turn settles, and a hidden continuation message resumes the
-conversation. An anti-loop guard rejects back-to-back calls until one normal
-turn without a `compact_context` call, or new user input, arrives.
+Compaction runs when the turn settles. An anti-loop guard prevents back-to-back calls.
 
-### Native path (`keepRecentTokens` omitted)
+### Native path
 
-Uses Pi's configured compaction settings, the same path as `/compact`.
+Leave `keepRecentTokens` empty to use Pi's default settings.
 
-### Override path (`keepRecentTokens` given)
+### Override path
 
-Runs at `agent_before_settle` with the requested `keepRecentTokens`. `0` is a
-full checkpoint: nothing before the compaction is kept. Cut points are
-restricted to committed session entries, so uncommitted preview drafts are
-never referenced.
-
-Two trade-offs of the override path:
-
-- **`fromHook: true` and file carry-over.** Override compactions are committed
-  through Pi's boundary hook and marked `fromHook: true`. Pi's native
-  compaction never carries file lists over from `fromHook` entries, so a later
-  native `/compact` restarts file tracking. `pi-rem-context` tags its own
-  entries and carries their file lists forward, so repeated override
-  compactions keep tracking files that were read or modified.
-- **Escape during override compaction.** Pi's `agent_before_settle` abort
-  behavior stops the post-compaction continuation; the committed compaction
-  itself is kept. Escape does not cancel the in-flight override summary
-  request.
+Provide `keepRecentTokens` to force a specific size.
 
 ## Development
 
 ```bash
-npm install        # devDependencies only; host packages stay peer-only
-npm test           # unit, integration, and Pi loader smoke tests
-npm run typecheck  # tsc against the installed Pi release
+npm install
+npm test
+npm run typecheck
 ```
 
-Tests and typecheck resolve the host-provided packages
-(`@earendil-works/pi-coding-agent`, `typebox`) from the installed Pi release.
-Set `PI_NODE_MODULES` to point at a `node_modules` directory that provides
-them if auto-discovery does not find your installation.
+## License
+
+MIT
