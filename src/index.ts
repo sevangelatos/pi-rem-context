@@ -33,19 +33,19 @@ import {
 } from "./state.ts";
 
 const TOOL_DESCRIPTION =
-	"Voluntarily compact the conversation context. Older context is replaced by a summary while recent messages are kept, then the conversation continues automatically. The compaction runs when the current turn settles.";
+	"Proactively compact the conversation context to keep working memory focused and lean. Replaces older history with a structured summary while preserving recent messages, then automatically resumes the task once the current turn settles.";
 
-const PROMPT_SNIPPET = "Compact the conversation context to reduce token usage";
+const PROMPT_SNIPPET = "Compact the conversation to keep context focused and lean";
 
 const PROMPT_GUIDELINES = [
-	`Use ${TOOL_NAME} at milestone boundaries, such as after research or large exploratory output and before starting a new subtask, to free context tokens.`,
-	`Do not call ${TOOL_NAME} mid-edit or back-to-back; after one call it is unavailable until the next normal turn or new user input.`,
+	`Call ${TOOL_NAME} at natural checkpoints—after research, large exploratory output, or a finished subtask—to start the next phase with a clean, focused context.`,
+	`Pass customInstructions to ${TOOL_NAME} when you want specific findings, file paths, or constraints emphasized in the summary.`,
 ];
 
 const SCHEDULED_TEXT =
-	"Context compaction scheduled. It will run when the current turn settles, then the conversation continues automatically.";
+	"Compaction scheduled. Running now as the turn settles; the task will resume automatically.";
 
-const CONTINUE_AFTER_COMPACTION = "Context compaction completed. Continue the task from the compacted context.";
+const CONTINUE_AFTER_COMPACTION = "Context compacted. Continue the task.";
 
 const STATUS_COMPACTING = "Compacting context...";
 
@@ -100,10 +100,10 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 	): AgentBeforeSettleEventResult | undefined {
 		if (sessionEpoch !== epoch) return undefined;
 		if (ctx.hasUI) {
-			ctx.ui.notify(`Context compaction did not run: ${reason}. Continuing without compaction.`, "warning");
+			ctx.ui.notify(`Context compaction skipped (${reason}). Continuing.`, "warning");
 		}
 		return {
-			entries: [...(entries ?? []), continueMessage(`Context compaction did not run (${reason}). Continue the task without compaction.`)],
+			entries: [...(entries ?? []), continueMessage(`Context compaction skipped (${reason}). Continue the task.`)],
 			continue: true,
 		};
 	}
@@ -116,7 +116,10 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 		promptGuidelines: PROMPT_GUIDELINES,
 		parameters: Type.Object({
 			customInstructions: Type.Optional(
-				Type.String({ description: "Extra instructions for the compaction summary, appended to the default prompt." }),
+				Type.String({
+					description:
+						"Focus areas or specific details to highlight in the summary (e.g., key findings, decisions, or constraints for the next step).",
+				}),
 			),
 			keepRecentTokens: Type.Optional(
 				Type.Integer({
@@ -344,12 +347,12 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 							inFlightDefaultCompaction = false;
 							if (sessionEpoch === epoch && !(wasAborted || /cancel/i.test(error.message))) {
 								if (ctx.hasUI) {
-									ctx.ui.notify(`Context compaction did not run: ${error.message}. Continuing without compaction.`, "warning");
+									ctx.ui.notify(`Context compaction skipped (${error.message}). Continuing.`, "warning");
 								}
 								pi.sendMessage(
 									{
 										customType: CONTINUE_MESSAGE_TYPE,
-										content: `Context compaction did not run (${error.message}). Continue the task without compaction.`,
+										content: `Context compaction skipped (${error.message}). Continue the task.`,
 										display: false,
 									},
 									{ triggerTurn: true },

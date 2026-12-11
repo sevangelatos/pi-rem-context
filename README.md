@@ -2,11 +2,16 @@
 
 REM sleep for your Pi agent's context.
 
-`pi-rem-context` adds an opt-in, LLM-callable `compact_context` tool. The model
-can request voluntary context compaction at milestone boundaries — after
-research or large exploratory output, before starting new work — instead of
-waiting for Pi's automatic threshold. Compaction runs through Pi's default
-compaction mechanism, and the conversation continues automatically afterwards.
+Long sessions accumulate stale tool output, dead-end explorations, and
+superseded context — "context rot" that degrades reasoning long before you hit
+the hard token limit. Just as REM sleep consolidates memories so you wake up
+refreshed, `pi-rem-context` lets the agent proactively compact its context at
+natural milestone boundaries (after research, large exploratory reads, or a
+completed subtask) to keep working memory focused and lean.
+
+It adds an opt-in, LLM-callable `compact_context` tool. Older history is
+distilled into a structured summary through Pi's default compaction mechanism,
+and the agent picks up the task refreshed automatically once the turn settles.
 
 ## Requirements
 
@@ -44,7 +49,7 @@ order (branch state beats the CLI flag, which beats Pi's resolved defaults):
 ## The `compact_context` tool
 
 ```text
-customInstructions?: string        extra instructions appended to the summary prompt
+customInstructions?: string        focus areas or details to highlight in the summary
 keepRecentTokens?: integer (>= 0)  approximate tokens of recent context to keep
 ```
 
