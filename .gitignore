@@ -1,0 +1,4 @@
+node_modules/
+.tsconfig.typecheck.json
+*.log
+.DS_Store

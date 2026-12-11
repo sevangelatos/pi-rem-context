@@ -1,0 +1,31 @@
+{
+  "name": "pi-rem-context",
+  "version": "0.1.0",
+  "description": "REM sleep for your Pi agent's context: an opt-in compact_context tool for voluntary compaction",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "test": "node --import ./scripts/test-loader.mjs --test \"test/*.test.ts\"",
+    "typecheck": "node scripts/typecheck.mjs"
+  }
+}
