@@ -5,8 +5,21 @@
   "type": "module",
   "license": "MIT",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "pi-coding-agent",
+    "compaction",
+    "context-management"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sevangelatos/pi-rem-context.git"
+  },
+  "homepage": "https://github.com/sevangelatos/pi-rem-context#readme",
+  "bugs": {
+    "url": "https://github.com/sevangelatos/pi-rem-context/issues"
+  },
   "pi": {
     "extensions": [
       "./src/index.ts"
