@@ -1,5 +1,5 @@
 /**
- * pi-rem-context: an opt-in, LLM-callable `compact_context` tool for voluntary
+ * pi-rem-context: an opt-in, LLM-callable `compact_context` tool for proactive
  * context compaction using Pi's default compaction mechanism, an optional
  * keepRecentTokens override path, auto-continuation, and user-controlled
  * activation via `/rem-context` or `--rem-context`.
@@ -62,7 +62,7 @@ function isAbortError(error: unknown): boolean {
 /**
  * Creates the pi-rem-context extension: registers the compact_context tool,
  * the /rem-context command, the --rem-context flag, and the lifecycle
- * handlers that schedule and run voluntary compactions.
+ * handlers that schedule and run proactive compactions.
  */
 export default function piRemContextExtension(pi: ExtensionAPI): void {
 	/** Request recorded by the tool, consumed at settle (default) or before settle (override). */
@@ -214,6 +214,9 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 		inFlightDefaultCompaction = false;
 		lastDefaultCompactionAborted = false;
 		guard.reset();
+		// Capture the active state as the baseline for later /tree switches; on /reload,
+		// Pi preserves runtime active tools so the current toggle state intentionally
+		// becomes the new baseline.
 		initialDefaultEnabled = pi.getActiveTools().includes(TOOL_NAME);
 		applyActivation(ctx, "session_start");
 	});
@@ -254,7 +257,7 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 		const keepRecentTokens = request.keepRecentTokens;
 		const customInstructions = request.customInstructions;
 		const signal = ctx.signal;
-		ctx.ui.setStatus(STATUS_KEY, STATUS_COMPACTING);
+		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, STATUS_COMPACTING);
 		try {
 			if (ctx.model === undefined) {
 				return reportAndResume(ctx, event.entries, epoch, "no model is selected");
@@ -297,7 +300,7 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 			}
 			return reportAndResume(ctx, event.entries, epoch, error instanceof Error ? error.message : String(error));
 		} finally {
-			ctx.ui.setStatus(STATUS_KEY, undefined);
+			if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 		}
 	});
 
@@ -321,7 +324,7 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 				if (!finished) {
 					finished = true;
 					resolve();
-			}
+				}
 			};
 			try {
 				ctx.compact({

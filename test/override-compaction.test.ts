@@ -227,11 +227,49 @@ test("metadata walk-back never lands on an uncommitted preview entry", () => {
 	const keep = tokensOf(asst2) + tokensOf(user2);
 	const prepared = prepareOverrideCompaction(entries, keep, persisted);
 	assert.ok(prepared);
-	// The backward metadata scan lands on pv-1; the persisted walk-back moves it to e2.
+	// The metadata walk-back stops before uncommitted pv-1 instead of overshooting to e2.
+	assert.equal(prepared.draftFirstKeptEntryId, "e3");
+	assert.equal(prepared.preparation.isSplitTurn, false);
+	assert.deepEqual(prepared.preparation.turnPrefixMessages, []);
+	assert.deepEqual(prepared.preparation.messagesToSummarize, [user1, asst1]);
+});
+
+test("persisted zero-message metadata before a cut point is kept without overshooting into the previous turn", () => {
+	const user1 = userMsg(longText("user1"));
+	const asst1 = assistantMsg(longText("asst1"));
+	const stateEntry = zeroMessageCustomEntry("e3");
+	const user2 = userMsg(longText("user2"));
+	const asst2 = assistantMsg(longText("asst2"));
+	const entries = [
+		messageEntry(user1, "e1"),
+		messageEntry(asst1, "e2"),
+		stateEntry,
+		messageEntry(user2, "e4"),
+		messageEntry(asst2, "e5"),
+	];
+	const persisted = new Set(["e1", "e2", "e3", "e4", "e5"]);
+
+	const keep = tokensOf(asst2) + tokensOf(user2);
+	const prepared = prepareOverrideCompaction(entries, keep, persisted);
+	assert.ok(prepared);
+	assert.equal(prepared.draftFirstKeptEntryId, "e3");
+	assert.equal(prepared.preparation.isSplitTurn, false);
+	assert.deepEqual(prepared.preparation.turnPrefixMessages, []);
+	assert.deepEqual(prepared.preparation.messagesToSummarize, [user1, asst1]);
+});
+
+test("persisted zero-message metadata after a single prior entry still summarizes that entry", () => {
+	const user1 = userMsg(longText("user1"));
+	const stateEntry = zeroMessageCustomEntry("e2");
+	const user2 = userMsg(longText("user2"));
+	const entries = [messageEntry(user1, "e1"), stateEntry, messageEntry(user2, "e3")];
+	const persisted = new Set(["e1", "e2", "e3"]);
+
+	const prepared = prepareOverrideCompaction(entries, tokensOf(user2), persisted);
+	assert.ok(prepared);
 	assert.equal(prepared.draftFirstKeptEntryId, "e2");
-	assert.equal(prepared.preparation.isSplitTurn, true);
-	assert.deepEqual(prepared.preparation.turnPrefixMessages, [user1]);
-	assert.deepEqual(prepared.preparation.messagesToSummarize, []);
+	assert.equal(prepared.preparation.isSplitTurn, false);
+	assert.deepEqual(prepared.preparation.messagesToSummarize, [user1]);
 });
 
 test("an oversized turn splits at an assistant message with a turn prefix", () => {
@@ -275,15 +313,24 @@ test("persisted walk-back never cuts on a tool result entry", () => {
 	];
 	const persisted = new Set(["e1", "e2", "e3", "e4"]);
 
-	// Budget equals asst2 alone: the scan cuts at e4, the metadata walk-back crosses
-	// the zero-message preview entry, and the persisted walk-back must skip the
-	// persisted tool result (e3) instead of starting the kept context on it.
+	// Budget equals asst2 alone: the cut stays at e4 (stopping before uncommitted pv-1)
+	// and never lands on the preceding persisted tool result (e3).
 	const prepared = prepareOverrideCompaction(entries, tokensOf(asst2), persisted);
 	assert.ok(prepared);
-	assert.equal(prepared.draftFirstKeptEntryId, "e2");
+	assert.equal(prepared.draftFirstKeptEntryId, "e4");
 	assert.equal(prepared.preparation.isSplitTurn, true);
-	assert.deepEqual(prepared.preparation.turnPrefixMessages, [user1]);
+	assert.deepEqual(prepared.preparation.turnPrefixMessages, [user1, asst1, toolResult1]);
 	assert.deepEqual(prepared.preparation.messagesToSummarize, []);
+
+	// Even when e4 is uncommitted (preview), the cut must skip persisted toolResult1 (e3)
+	// and land on e2 instead of starting kept context on a tool result.
+	const persistedWithoutAsst2 = new Set(["e1", "e2", "e3"]);
+	const preparedWithoutAsst2 = prepareOverrideCompaction(entries, tokensOf(asst2), persistedWithoutAsst2);
+	assert.ok(preparedWithoutAsst2);
+	assert.equal(preparedWithoutAsst2.draftFirstKeptEntryId, "e2");
+	assert.equal(preparedWithoutAsst2.preparation.isSplitTurn, true);
+	assert.deepEqual(preparedWithoutAsst2.preparation.turnPrefixMessages, [user1]);
+	assert.deepEqual(preparedWithoutAsst2.preparation.messagesToSummarize, []);
 });
 
 test("returns undefined when no persisted cut candidate exists", () => {

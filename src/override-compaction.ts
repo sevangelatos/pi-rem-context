@@ -160,20 +160,22 @@ function findProjectedCutPoint(
 		suffix.every((entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)));
 	if (isRecoveryOmissionSuffix) cutIndex++;
 
-	while (cutIndex > startIndex) {
-		const previous = entries[cutIndex - 1];
-		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
-		cutIndex--;
-	}
-
-	// Never hand an uncommitted preview id to the session: walk back to the nearest
-	// persisted cut candidate so the cut can neither reference a throwaway UUID nor
-	// start the kept context on a non-cut entry such as a tool result.
+	// Never hand an uncommitted preview id or a non-cut entry (such as a tool
+	// result) to the session: walk back to the nearest persisted cut candidate
+	// before including any leading persisted zero-message metadata entries.
 	if (persistedEntryIds !== undefined) {
 		while (cutIndex > startIndex && !isProjectedCutCandidate(entries[cutIndex], persistedEntryIds)) cutIndex--;
 	}
+	const cutCandidateIndex = cutIndex;
 
-	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
+	while (cutIndex > startIndex) {
+		const previous = entries[cutIndex - 1];
+		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
+		if (persistedEntryIds !== undefined && !persistedEntryIds.has(previous.sourceEntry.id)) break;
+		cutIndex--;
+	}
+
+	const startsTurn = isProjectedTurnStart(entries[cutCandidateIndex]);
 	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, cutIndex, startIndex);
 	return {
 		firstKeptEntryIndex: cutIndex,
@@ -296,7 +298,13 @@ export function prepareOverrideCompaction(
 		const cutPoint = findProjectedCutPoint(contextEntries, boundaryStart, contextEntries.length, keepRecentTokens, persistedEntryIds);
 		const cutEntry = contextEntries[cutPoint.firstKeptEntryIndex];
 		if (cutEntry === undefined) return undefined;
-		if (persistedEntryIds !== undefined && !isProjectedCutCandidate(cutEntry, persistedEntryIds)) return undefined;
+		if (
+			persistedEntryIds !== undefined &&
+			(!persistedEntryIds.has(cutEntry.sourceEntry.id) ||
+				(cutEntry.messages.length > 0 && !isProjectedCutCandidate(cutEntry, persistedEntryIds)))
+		) {
+			return undefined;
+		}
 		firstKeptEntryId = cutEntry.sourceEntry.id;
 		isSplitTurn = cutPoint.isSplitTurn;
 		historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
@@ -363,10 +371,6 @@ export async function runOverrideCompaction(request: OverrideCompactionRequest):
 		request.signal,
 		request.thinkingLevel,
 		(model, context, options) => request.modelRegistry.streamSimple(model, context, options),
-		undefined,
-		undefined,
-		undefined,
-		undefined,
 	);
 	const details = result.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined;
 	return {
