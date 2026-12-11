@@ -172,6 +172,15 @@ function resolveExportTarget(packageDir, specifier, kinds) {
 	if (!existsSync(file)) {
 		throw new Error(`Resolved entry for "${specifier}" does not exist: ${file}`);
 	}
+	// Type resolution mirrors tsc: when an exports map has no "types" condition,
+	// declarations sit next to the runtime file (index.mjs -> index.d.mts).
+	if (kinds[0] === "types" && /\.(mjs|cjs|js)$/.test(file)) {
+		const declaration = file
+			.replace(/\.mjs$/, ".d.mts")
+			.replace(/\.cjs$/, ".d.cts")
+			.replace(/\.js$/, ".d.ts");
+		if (existsSync(declaration)) return declaration;
+	}
 	return file;
 }
 

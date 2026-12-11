@@ -1,0 +1,345 @@
+/**
+ * pi-rem-context: an opt-in, LLM-callable `compact_context` tool for voluntary
+ * context compaction using Pi's default compaction mechanism, an optional
+ * keepRecentTokens override path, auto-continuation, and user-controlled
+ * activation via `/rem-context` or `--rem-context`.
+ */
+import { Type } from "typebox";
+import type {
+	AgentBeforeSettleEventResult,
+	ExtensionAPI,
+	ExtensionContext,
+	SessionBoundaryDraft,
+} from "@earendil-works/pi-coding-agent";
+
+import {
+	prepareOverrideCompaction,
+	runOverrideCompaction,
+} from "./override-compaction.ts";
+import {
+	CompactionGuard,
+	CONTINUE_MESSAGE_TYPE,
+	FLAG_NAME,
+	findBranchActivationState,
+	normalizeCustomInstructions,
+	STATE_ENTRY_TYPE,
+	STATUS_KEY,
+	TOOL_NAME,
+	resolveActivation,
+	toggleToolInList,
+	validateKeepRecentTokens,
+	type ActivationContext,
+	type PendingCompactionRequest,
+} from "./state.ts";
+
+const TOOL_DESCRIPTION =
+	"Voluntarily compact the conversation context. Older context is replaced by a summary while recent messages are kept, then the conversation continues automatically. The compaction runs when the current turn settles.";
+
+const PROMPT_SNIPPET = "Compact the conversation context to reduce token usage";
+
+const PROMPT_GUIDELINES = [
+	`Use ${TOOL_NAME} at milestone boundaries, such as after research or large exploratory output and before starting a new subtask, to free context tokens.`,
+	`Do not call ${TOOL_NAME} mid-edit or back-to-back; after one call it is unavailable until the next normal turn or new user input.`,
+];
+
+const SCHEDULED_TEXT =
+	"Context compaction scheduled. It will run when the current turn settles, then the conversation continues automatically.";
+
+const CONTINUE_AFTER_COMPACTION = "Context compaction completed. Continue the task from the compacted context.";
+
+const STATUS_COMPACTING = "Compacting context...";
+
+const SUBCOMMANDS = ["on", "off", "status"] as const;
+
+function continueMessage(content: string): SessionBoundaryDraft {
+	return { type: "custom_message", customType: CONTINUE_MESSAGE_TYPE, content, display: false };
+}
+
+function isAbortError(error: unknown): boolean {
+	return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * Creates the pi-rem-context extension: registers the compact_context tool,
+ * the /rem-context command, the --rem-context flag, and the lifecycle
+ * handlers that schedule and run voluntary compactions.
+ */
+export default function piRemContextExtension(pi: ExtensionAPI): void {
+	/** Request recorded by the tool, consumed at settle (default) or before settle (override). */
+	let pendingRequest: PendingCompactionRequest | undefined;
+	/** True while a ctx.compact() started from agent_settled is in flight. */
+	let inFlightDefaultCompaction = false;
+	/** Set by session_compact_failed while a plugin compaction is in flight. */
+	let lastDefaultCompactionAborted = false;
+	/** Identifies the newest default compaction so superseded callbacks stay inert. */
+	let defaultCompactionSeq = 0;
+	/** Incremented on every session start or tree switch to invalidate late callbacks. */
+	let sessionEpoch = 0;
+	/** Active-tool state captured at session start, before any override. */
+	let initialDefaultEnabled = false;
+	const guard = new CompactionGuard();
+
+	function applyActivation(ctx: ExtensionContext, context: ActivationContext): void {
+		const branchEnabled = findBranchActivationState(ctx.sessionManager.getBranch());
+		const flag = pi.getFlag(FLAG_NAME);
+		const decision = resolveActivation({
+			branchEnabled,
+			cliFlag: typeof flag === "boolean" ? flag : undefined,
+			baselineEnabled: initialDefaultEnabled,
+			context,
+		});
+		if (decision.action === "preserve") return;
+		pi.setActiveTools(toggleToolInList(pi.getActiveTools(), TOOL_NAME, decision.enabled));
+	}
+
+	function reportAndResume(
+		ctx: ExtensionContext,
+		entries: AgentBeforeSettleEventResult["entries"],
+		epoch: number,
+		reason: string,
+	): AgentBeforeSettleEventResult | undefined {
+		if (sessionEpoch !== epoch) return undefined;
+		if (ctx.hasUI) {
+			ctx.ui.notify(`Context compaction did not run: ${reason}. Continuing without compaction.`, "warning");
+		}
+		return {
+			entries: [...(entries ?? []), continueMessage(`Context compaction did not run (${reason}). Continue the task without compaction.`)],
+			continue: true,
+		};
+	}
+
+	pi.registerTool({
+		name: TOOL_NAME,
+		label: "Compact context",
+		description: TOOL_DESCRIPTION,
+		promptSnippet: PROMPT_SNIPPET,
+		promptGuidelines: PROMPT_GUIDELINES,
+		parameters: Type.Object({
+			customInstructions: Type.Optional(
+				Type.String({ description: "Extra instructions for the compaction summary, appended to the default prompt." }),
+			),
+			keepRecentTokens: Type.Optional(
+				Type.Integer({
+					minimum: 0,
+					description:
+						"Approximate tokens of recent context to keep. 0 keeps nothing; omit to use the session's configured compaction settings.",
+				}),
+			),
+		}),
+		defaultActive: false,
+		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+			const validation = validateKeepRecentTokens(params.keepRecentTokens);
+			if (!validation.ok) {
+				return {
+					content: [{ type: "text", text: `Invalid compact_context request: ${validation.error}` }],
+					details: undefined,
+					isError: true,
+				};
+			}
+			if (guard.blocked) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Context compaction was recently completed. Wait for a normal turn or new user input before compacting again.",
+						},
+					],
+					details: undefined,
+					isError: true,
+				};
+			}
+			if (pendingRequest !== undefined) {
+				return {
+					content: [{ type: "text", text: "A context compaction is already scheduled for the current turn." }],
+					details: undefined,
+					isError: true,
+				};
+			}
+			pendingRequest = {
+				customInstructions: normalizeCustomInstructions(params.customInstructions),
+				keepRecentTokens: validation.value,
+			};
+			return {
+				content: [{ type: "text", text: SCHEDULED_TEXT }],
+				details: undefined,
+				terminate: true,
+			};
+		},
+	});
+
+	pi.registerCommand("rem-context", {
+		description: "Enable, disable, or inspect the compact_context tool for this session.",
+		getArgumentCompletions(argumentPrefix) {
+			return SUBCOMMANDS.filter((subcommand) => subcommand.startsWith(argumentPrefix)).map((subcommand) => ({
+				value: subcommand,
+				label: subcommand,
+			}));
+		},
+		async handler(args, ctx) {
+			const arg = args.trim().toLowerCase();
+			if (arg === "status") {
+				const enabled = pi.getActiveTools().includes(TOOL_NAME);
+				ctx.ui.notify(`compact_context is ${enabled ? "enabled" : "disabled"} for this session.`, "info");
+				return;
+			}
+			let enabled: boolean;
+			if (arg === "on") enabled = true;
+			else if (arg === "off") enabled = false;
+			else if (arg === "") enabled = !pi.getActiveTools().includes(TOOL_NAME);
+			else {
+				ctx.ui.notify(`Unknown /rem-context argument "${args.trim()}". Use on, off, or status.`, "warning");
+				return;
+			}
+			pi.setActiveTools(toggleToolInList(pi.getActiveTools(), TOOL_NAME, enabled));
+			pi.appendEntry(STATE_ENTRY_TYPE, { enabled });
+			ctx.ui.notify(
+				`compact_context ${enabled ? "enabled" : "disabled"} for this session (saved on this branch).`,
+				"info",
+			);
+		},
+	});
+
+	pi.registerFlag(FLAG_NAME, {
+		type: "boolean",
+		default: false,
+		description: "Activate the compact_context tool for this process.",
+	});
+
+	pi.on("session_start", async (_event, ctx) => {
+		sessionEpoch += 1;
+		pendingRequest = undefined;
+		inFlightDefaultCompaction = false;
+		lastDefaultCompactionAborted = false;
+		guard.reset();
+		initialDefaultEnabled = pi.getActiveTools().includes(TOOL_NAME);
+		applyActivation(ctx, "session_start");
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		sessionEpoch += 1;
+		pendingRequest = undefined;
+		inFlightDefaultCompaction = false;
+		lastDefaultCompactionAborted = false;
+		guard.reset();
+		applyActivation(ctx, "session_tree");
+	});
+
+	pi.on("input", async (event) => {
+		if (event.source !== "extension") guard.noteUserInput();
+	});
+
+	pi.on("turn_end", async (event) => {
+		guard.noteTurnEnd(event.outcome, event.toolResults.some((result) => result.toolName === TOOL_NAME));
+	});
+
+	pi.on("session_compact_failed", async (event) => {
+		if (inFlightDefaultCompaction) lastDefaultCompactionAborted = Boolean(event.aborted);
+	});
+
+	pi.on("agent_before_settle", async (event, ctx) => {
+		const request = pendingRequest;
+		if (request === undefined || request.keepRecentTokens === undefined) return undefined;
+		if (event.outcome !== "completed") {
+			pendingRequest = undefined;
+			return undefined;
+		}
+		// Defer while queued steering/follow-up messages exist so they run first.
+		if (ctx.hasPendingMessages()) return undefined;
+		pendingRequest = undefined;
+
+		const epoch = sessionEpoch;
+		const keepRecentTokens = request.keepRecentTokens;
+		const customInstructions = request.customInstructions;
+		const signal = ctx.signal;
+		ctx.ui.setStatus(STATUS_KEY, STATUS_COMPACTING);
+		try {
+			if (ctx.model === undefined) {
+				return reportAndResume(ctx, event.entries, epoch, "no model is selected");
+			}
+			const persistedEntryIds = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
+			const preparation = prepareOverrideCompaction(event.context.contextEntries, keepRecentTokens, persistedEntryIds);
+			if (preparation === undefined) {
+				return reportAndResume(ctx, event.entries, epoch, "there is nothing to compact yet");
+			}
+			const outcome = await runOverrideCompaction({
+				preparation,
+				model: ctx.model,
+				modelRegistry: ctx.modelRegistry,
+				customInstructions,
+				thinkingLevel: ctx.thinkingLevel,
+				signal,
+			});
+			if (sessionEpoch !== epoch) return undefined;
+			guard.markCompacted();
+			if (ctx.hasUI) ctx.ui.notify("Context compacted (pi-rem-context).", "info");
+			return {
+				entries: [
+					...event.entries,
+					{
+						type: "compaction",
+						summary: outcome.summary,
+						firstKeptEntryId: outcome.firstKeptEntryId,
+						details: outcome.details,
+						usage: outcome.usage,
+					},
+					continueMessage(CONTINUE_AFTER_COMPACTION),
+				],
+				continue: true,
+			};
+		} catch (error) {
+			if (sessionEpoch !== epoch) return undefined;
+			if (isAbortError(error) || signal?.aborted === true) {
+				if (ctx.hasUI) ctx.ui.notify("Context compaction was aborted.", "info");
+				return undefined;
+			}
+			return reportAndResume(ctx, event.entries, epoch, error instanceof Error ? error.message : String(error));
+		} finally {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+		}
+	});
+
+	pi.on("agent_settled", async (event, ctx) => {
+		const request = pendingRequest;
+		pendingRequest = undefined;
+		if (event.aborted || request === undefined || request.keepRecentTokens !== undefined) return;
+
+		const epoch = sessionEpoch;
+		const customInstructions = request.customInstructions;
+		const seq = ++defaultCompactionSeq;
+		inFlightDefaultCompaction = true;
+		lastDefaultCompactionAborted = false;
+		ctx.compact({
+			customInstructions,
+			onComplete: () => {
+				if (seq !== defaultCompactionSeq) return;
+				inFlightDefaultCompaction = false;
+				if (sessionEpoch !== epoch) return;
+				guard.markCompacted();
+				if (ctx.hasUI) ctx.ui.notify("Context compacted (pi-rem-context).", "info");
+				pi.sendMessage(
+					{ customType: CONTINUE_MESSAGE_TYPE, content: CONTINUE_AFTER_COMPACTION, display: false },
+					{ triggerTurn: true },
+				);
+			},
+			onError: (error) => {
+				if (seq !== defaultCompactionSeq) return;
+				const wasAborted = lastDefaultCompactionAborted;
+				lastDefaultCompactionAborted = false;
+				inFlightDefaultCompaction = false;
+				if (sessionEpoch !== epoch) return;
+				if (wasAborted || /cancel/i.test(error.message)) return;
+				if (ctx.hasUI) {
+					ctx.ui.notify(`Context compaction did not run: ${error.message}. Continuing without compaction.`, "warning");
+				}
+				pi.sendMessage(
+					{
+						customType: CONTINUE_MESSAGE_TYPE,
+						content: `Context compaction did not run (${error.message}). Continue the task without compaction.`,
+						display: false,
+					},
+					{ triggerTurn: true },
+				);
+			},
+		});
+	});
+}
