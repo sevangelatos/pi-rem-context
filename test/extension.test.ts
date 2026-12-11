@@ -248,6 +248,23 @@ function createHarness(options: HarnessOptions = {}) {
 	};
 }
 
+/**
+ * The settled handler awaits the whole compaction, so `agent_settled` does not
+ * resolve until the compaction callbacks fire. Start the emit and wait for the
+ * mock ctx.compact to be reached, then drive the callbacks from the test.
+ */
+function startSettled(harness: ReturnType<typeof createHarness>, aborted = false) {
+	return harness.emit("agent_settled", { type: "agent_settled", aborted });
+}
+
+async function waitForCompacts(harness: ReturnType<typeof createHarness>, count: number) {
+	for (let i = 0; i < 500; i++) {
+		if (harness.compactCalls.length >= count) return;
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	}
+	assert.ok(false, `timed out waiting for ${count} ctx.compact call(s)`);
+}
+
 function beforeSettleEvent(
 	eventOptions: {
 		outcome?: "completed" | "aborted" | "error";
@@ -443,11 +460,12 @@ test("default path compacts at settle and sends a hidden continuation", async ()
 	const settleResults = await harness.emit("agent_before_settle", beforeSettleEvent());
 	assert.deepEqual(settleResults, [undefined], "default request is not handled at before settle");
 
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
-	assert.equal(harness.compactCalls.length, 1);
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls[0].customInstructions, "Keep API notes");
 
 	harness.compactCalls[0].onComplete?.({ summary: "done" });
+	await settled;
 	assert.equal(harness.sentMessages.length, 1);
 	assert.equal(harness.sentMessages[0].message.customType, CONTINUE_MESSAGE_TYPE);
 	assert.equal(harness.sentMessages[0].message.display, false);
@@ -462,10 +480,12 @@ test("default path compacts at settle and sends a hidden continuation", async ()
 test("default path error resumes with the reason and never falls back to override", async () => {
 	const harness = createHarness();
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls.length, 1);
 
 	harness.compactCalls[0].onError?.(new Error("Nothing to compact (session too small)"));
+	await settled;
 	assert.equal(harness.sentMessages.length, 1);
 	assert.ok(harness.sentMessages[0].message.content.includes("Nothing to compact (session too small)"));
 	assert.equal(harness.sentMessages[0].message.customType, CONTINUE_MESSAGE_TYPE);
@@ -477,8 +497,10 @@ test("default path error resumes with the reason and never falls back to overrid
 test("cancel-like compaction errors do not resume", async () => {
 	const harness = createHarness();
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	harness.compactCalls[0].onError?.(new Error("compaction cancelled"));
+	await settled;
 	assert.deepEqual(harness.sentMessages, []);
 });
 
@@ -492,8 +514,10 @@ test("a prior non-plugin compaction failure does not suppress a later resume", a
 		fromExtension: false,
 	});
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	harness.compactCalls[0].onError?.(new Error("rate limited"));
+	await settled;
 	assert.equal(harness.sentMessages.length, 1);
 	assert.ok(harness.sentMessages[0].message.content.includes("rate limited"));
 });
@@ -505,14 +529,18 @@ test("user abort at settle cancels the pending request", async () => {
 	assert.equal(harness.compactCalls.length, 0);
 
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls.length, 1, "a later request still runs");
+	harness.compactCalls[0].onComplete?.({ summary: "done" });
+	await settled;
 });
 
 test("an in-flight abort via session_compact_failed suppresses the resume", async () => {
 	const harness = createHarness();
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls.length, 1);
 
 	await harness.emit("session_compact_failed", {
@@ -523,36 +551,44 @@ test("an in-flight abort via session_compact_failed suppresses the resume", asyn
 		fromExtension: false,
 	});
 	harness.compactCalls[0].onError?.(new Error("request aborted"));
+	await settled;
 	assert.deepEqual(harness.sentMessages, []);
 });
 
 test("late callbacks after a session replacement are ignored", async () => {
 	const completeHarness = createHarness();
 	await completeHarness.callTool({});
-	await completeHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const completeSettled = startSettled(completeHarness);
+	await waitForCompacts(completeHarness, 1);
 	await completeHarness.emit("session_start", { type: "session_start", reason: "new" });
 	completeHarness.compactCalls[0].onComplete?.({ summary: "done" });
+	await completeSettled;
 	assert.deepEqual(completeHarness.sentMessages, []);
 
 	const errorHarness = createHarness();
 	await errorHarness.callTool({});
-	await errorHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const errorSettled = startSettled(errorHarness);
+	await waitForCompacts(errorHarness, 1);
 	await errorHarness.emit("session_tree", { type: "session_tree", newLeafId: "leaf", oldLeafId: null });
 	errorHarness.compactCalls[0].onError?.(new Error("boom"));
+	await errorSettled;
 	assert.deepEqual(errorHarness.sentMessages, []);
 });
 
 test("callbacks from a superseded compaction do not interfere with the newer one", async () => {
 	const harness = createHarness();
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const firstSettled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	const superseded = harness.compactCalls[0];
 
 	await harness.callTool({ customInstructions: "second" });
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const secondSettled = startSettled(harness);
+	await waitForCompacts(harness, 2);
 	assert.equal(harness.compactCalls.length, 2);
 
 	superseded.onComplete?.({ summary: "stale" });
+	await firstSettled;
 	assert.deepEqual(harness.sentMessages, [], "stale onComplete does not send");
 
 	// The in-flight flag still belongs to the second compaction, so its abort is recorded.
@@ -564,6 +600,7 @@ test("callbacks from a superseded compaction do not interfere with the newer one
 		fromExtension: false,
 	});
 	harness.compactCalls[1].onError?.(new Error("boom"));
+	await secondSettled;
 	assert.deepEqual(harness.sentMessages, [], "second compaction respects the recorded abort");
 });
 
@@ -758,8 +795,11 @@ test("a leftover override request is cleared at settle and never leaks", async (
 	assert.equal(harness.compactCalls.length, 0);
 
 	await harness.callTool({});
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls.length, 1, "the next default request still runs");
+	harness.compactCalls[0].onComplete?.({ summary: "done" });
+	await settled;
 });
 
 // --- anti-loop and parallel calls ------------------------------------------------------
@@ -777,9 +817,12 @@ test("parallel calls: the first schedules, duplicates are rejected until settled
 	const overrideDuplicate = await harness.callTool({ keepRecentTokens: 5 });
 	assert.equal(overrideDuplicate.isError, true);
 
-	await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+	const settled = startSettled(harness);
+	await waitForCompacts(harness, 1);
 	assert.equal(harness.compactCalls.length, 1);
 	assert.equal(harness.compactCalls[0].customInstructions, "A", "the first request wins");
+	harness.compactCalls[0].onComplete?.({ summary: "done" });
+	await settled;
 });
 
 test("a turn containing compact_context does not unblock the guard", async () => {

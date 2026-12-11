@@ -308,38 +308,63 @@ export default function piRemContextExtension(pi: ExtensionAPI): void {
 		const seq = ++defaultCompactionSeq;
 		inFlightDefaultCompaction = true;
 		lastDefaultCompactionAborted = false;
-		ctx.compact({
-			customInstructions,
-			onComplete: () => {
-				if (seq !== defaultCompactionSeq) return;
-				inFlightDefaultCompaction = false;
-				if (sessionEpoch !== epoch) return;
-				guard.markCompacted();
-				if (ctx.hasUI) ctx.ui.notify("Context compacted (pi-rem-context).", "info");
-				pi.sendMessage(
-					{ customType: CONTINUE_MESSAGE_TYPE, content: CONTINUE_AFTER_COMPACTION, display: false },
-					{ triggerTurn: true },
-				);
-			},
-			onError: (error) => {
-				if (seq !== defaultCompactionSeq) return;
-				const wasAborted = lastDefaultCompactionAborted;
-				lastDefaultCompactionAborted = false;
-				inFlightDefaultCompaction = false;
-				if (sessionEpoch !== epoch) return;
-				if (wasAborted || /cancel/i.test(error.message)) return;
-				if (ctx.hasUI) {
-					ctx.ui.notify(`Context compaction did not run: ${error.message}. Continuing without compaction.`, "warning");
-				}
-				pi.sendMessage(
-					{
-						customType: CONTINUE_MESSAGE_TYPE,
-						content: `Context compaction did not run (${error.message}). Continue the task without compaction.`,
-						display: false,
+		// Await the compaction inside the settled handler. The session resolves its idle wait
+		// right after the settled handlers return, and ctx.compact() only registers its abort
+		// controller asynchronously; without this await, non-interactive (print) runs dispose
+		// the session before the summary call finishes and the continuation never starts.
+		await new Promise<void>((resolve) => {
+			let finished = false;
+			const finish = () => {
+				if (!finished) {
+					finished = true;
+					resolve();
+			}
+			};
+			try {
+				ctx.compact({
+					customInstructions,
+					onComplete: () => {
+						if (seq === defaultCompactionSeq) {
+							inFlightDefaultCompaction = false;
+							if (sessionEpoch === epoch) {
+								guard.markCompacted();
+								if (ctx.hasUI) ctx.ui.notify("Context compacted (pi-rem-context).", "info");
+								pi.sendMessage(
+									{ customType: CONTINUE_MESSAGE_TYPE, content: CONTINUE_AFTER_COMPACTION, display: false },
+									{ triggerTurn: true },
+								);
+							}
+						}
+						finish();
 					},
-					{ triggerTurn: true },
-				);
-			},
+					onError: (error) => {
+						if (seq === defaultCompactionSeq) {
+							const wasAborted = lastDefaultCompactionAborted;
+							lastDefaultCompactionAborted = false;
+							inFlightDefaultCompaction = false;
+							if (sessionEpoch === epoch && !(wasAborted || /cancel/i.test(error.message))) {
+								if (ctx.hasUI) {
+									ctx.ui.notify(`Context compaction did not run: ${error.message}. Continuing without compaction.`, "warning");
+								}
+								pi.sendMessage(
+									{
+										customType: CONTINUE_MESSAGE_TYPE,
+										content: `Context compaction did not run (${error.message}). Continue the task without compaction.`,
+										display: false,
+									},
+									{ triggerTurn: true },
+								);
+							}
+						}
+						finish();
+					},
+				});
+			} catch {
+				// The host wrapper never throws synchronously; if a future host does, treat it
+				// as a failed compaction rather than hanging the settle flow.
+				if (seq === defaultCompactionSeq) inFlightDefaultCompaction = false;
+				finish();
+			}
 		});
 	});
 }
